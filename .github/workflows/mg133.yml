@@ -142,13 +142,20 @@ jobs:
         with:
           distribution: zulu
           java-version: '17'
-      - uses: android-actions/setup-android@v3
       - name: Install NDK
-        run: sdkmanager "ndk;27.3.13750724"
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null
+          "$SDKM" "ndk;27.3.13750724" > ndk.log 2>&1 || { echo "::error::NDK: $(tail -n 5 ndk.log | tr '\n' ' ')"; exit 1; }
       - name: Build APK
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleDebug
+          if ! ./gradlew :app:assembleDebug > build.log 2>&1; then
+            cat build.log
+            msg=$(grep -E -A4 'error:|^e: |What went wrong' build.log | head -n 30 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error::$msg"
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: MobileGlues-1.3.3-fixed
