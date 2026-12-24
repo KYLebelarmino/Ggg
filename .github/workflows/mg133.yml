@@ -1,0 +1,161 @@
+name: Build MobileGlues 1.3.3 APK (fixed)
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/mg133.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get APK project
+        uses: actions/checkout@v4
+        with:
+          repository: MobileGL-Dev/MobileGlues-plugin
+          ref: d9e6cdc
+          fetch-depth: 0
+      - name: Get MobileGlues 1.3.3
+        run: |
+          rm -rf MobileGlues
+          git clone https://github.com/MobileGL-Dev/MobileGlues MobileGlues
+          cd MobileGlues
+          git checkout 0502bdf
+          git submodule update --init --recursive
+      - name: Apply fixes
+        run: |
+          cd MobileGlues
+          cat > fix.py <<'PY'
+          import re
+          R='src/main/cpp/gl/'
+          def sub(f,old,new):
+              s=open(R+f,encoding='utf-8').read().replace('\r\n','\n')
+              assert s.count(old)==1,(f,old)
+              open(R+f,'w',encoding='utf-8').write(s.replace(old,new))
+
+          # 1) glClearBufferData / SubData were empty stubs
+          p=R+'gl_stub.cpp'
+          s=open(p,encoding='utf-8').read()
+          s,n=re.subn(r'(?m)^STUB_FUNCTION_HEAD\(void, glClearBuffer(Sub)?Data,.*\n','',s)
+          assert n==2,n
+          open(p,'w',encoding='utf-8').write(s)
+
+          sub('buffer.h','    GLAPI GLAPIENTRY void glBufferStorage(GLenum target, GLsizeiptr size, const void* data, GLbitfield flags);\n',
+          '''    GLAPI GLAPIENTRY void glBufferStorage(GLenum target, GLsizeiptr size, const void* data, GLbitfield flags);
+              GLAPI GLAPIENTRY void glClearBufferData(GLenum target, GLenum internalformat, GLenum format, GLenum type, const void* data);
+              GLAPI GLAPIENTRY void glClearBufferSubData(GLenum target, GLenum internalformat, GLintptr offset, GLsizeiptr size, GLenum format, GLenum type, const void* data);
+          ''')
+
+          clear='''static size_t mg_texel_bytes(GLenum format, GLenum type) {
+              size_t n = 4;
+              if (format == GL_RED || format == GL_RED_INTEGER) n = 1;
+              else if (format == GL_RG || format == GL_RG_INTEGER) n = 2;
+              else if (format == GL_RGB || format == GL_RGB_INTEGER) n = 3;
+              if (type == GL_UNSIGNED_BYTE || type == GL_BYTE) return n;
+              if (type == GL_UNSIGNED_SHORT || type == GL_SHORT || type == GL_HALF_FLOAT) return n * 2;
+              return n * 4;
+          }
+
+          // Fill by copying from a small temporary buffer. This also works on immutable storage.
+          void glClearBufferSubData(GLenum target, GLenum internalformat, GLintptr offset, GLsizeiptr size, GLenum format,
+                                    GLenum type, const void* data) {
+              LOG()
+              if (size <= 0) return;
+              size_t texel = mg_texel_bytes(format, type);
+              size_t chunk = (1u << 20) / texel * texel;
+              if ((size_t)size < chunk) chunk = (size_t)size;
+              std::vector<unsigned char> fill(chunk, 0);
+              if (data) {
+                  const unsigned char* src = static_cast<const unsigned char*>(data);
+                  for (size_t i = 0; i < chunk; ++i) fill[i] = src[i % texel];
+              }
+              GLenum tmpTarget = target == GL_COPY_READ_BUFFER ? GL_COPY_WRITE_BUFFER : GL_COPY_READ_BUFFER;
+              GLint prev = 0;
+              GLES.glGetIntegerv(tmpTarget == GL_COPY_READ_BUFFER ? 0x8F36 : 0x8F37, &prev);
+              GLuint tmp = 0;
+              GLES.glGenBuffers(1, &tmp);
+              GLES.glBindBuffer(tmpTarget, tmp);
+              GLES.glBufferData(tmpTarget, chunk, fill.data(), GL_STATIC_COPY);
+              for (GLsizeiptr done = 0; done < size; done += chunk) {
+                  GLsizeiptr left = size - done;
+                  GLES.glCopyBufferSubData(tmpTarget, target, 0, offset + done, left < (GLsizeiptr)chunk ? left : chunk);
+              }
+              GLES.glBindBuffer(tmpTarget, prev);
+              GLES.glDeleteBuffers(1, &tmp);
+              CHECK_GL_ERROR
+          }
+
+          void glClearBufferData(GLenum target, GLenum internalformat, GLenum format, GLenum type, const void* data) {
+              LOG()
+              GLint64 size = 0;
+              GLES.glGetBufferParameteri64v(target, GL_BUFFER_SIZE, &size);
+              glClearBufferSubData(target, internalformat, 0, (GLsizeiptr)size, format, type, data);
+          }
+
+          '''
+          # 2) buffers were never allocated without GL_EXT_buffer_storage
+          sub('buffer.cpp','        GLES.glBufferStorageEXT(target, size, data, flags);\n    }\n',
+          '        GLES.glBufferStorageEXT(target, size, data, flags);\n    } else {\n        GLES.glBufferData(target, size, data, GL_DYNAMIC_DRAW);\n    }\n')
+          sub('buffer.cpp','void glBufferStorage(GLenum target,',clear+'void glBufferStorage(GLenum target,')
+
+          # 3) glClearTexImage skipped 3D textures (the voxel image)
+          sub('texture.cpp','    INIT_CHECK_GL_ERROR_FORCE\n    GLuint fbo;\n    glGenFramebuffers(1, &fbo);\n    glBindFramebuffer(GL_FRAMEBUFFER, fbo);\n    CHECK_GL_ERROR_NO_INIT\n\n    glFramebufferTexture2D(',
+          '''    INIT_CHECK_GL_ERROR_FORCE
+              TextureObject* obj = mgGetTexObjectByID(texture);
+              if (obj && obj->depth > 1 && (format == GL_RED_INTEGER || format == GL_RG_INTEGER || format == GL_RGBA_INTEGER)) {
+                  GLint prevFbo = 0;
+                  GLboolean mask[4];
+                  GLboolean scissor = GLES.glIsEnabled(GL_SCISSOR_TEST);
+                  GLES.glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevFbo);
+                  GLES.glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+                  GLuint layerFbo = 0;
+                  GLES.glGenFramebuffers(1, &layerFbo);
+                  GLES.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, layerFbo);
+                  GLES.glDisable(GL_SCISSOR_TEST);
+                  GLES.glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                  const GLuint zero[4] = {0, 0, 0, 0}; // Iris clears these images to zero
+                  GLsizei layers = obj->depth >> level;
+                  for (GLsizei z = 0; z < (layers > 0 ? layers : 1); ++z) {
+                      GLES.glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, level, z);
+                      GLES.glClearBufferuiv(GL_COLOR, 0, zero);
+                  }
+                  GLES.glColorMask(mask[0], mask[1], mask[2], mask[3]);
+                  if (scissor) GLES.glEnable(GL_SCISSOR_TEST);
+                  GLES.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prevFbo);
+                  GLES.glDeleteFramebuffers(1, &layerFbo);
+                  CHECK_GL_ERROR_NO_INIT
+                  return;
+              }
+              GLuint fbo;
+              glGenFramebuffers(1, &fbo);
+              glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+              CHECK_GL_ERROR_NO_INIT
+
+              glFramebufferTexture2D(''')
+          PY
+          python3 fix.py
+      - name: Set version label
+        run: sed -i 's/versionName = "1.3.2"/versionName = "1.3.3"/; s/versionCode = 1320/versionCode = 1330/' app/build.gradle.kts
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install NDK
+        run: sdkmanager "ndk;27.3.13750724"
+      - name: Build APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MobileGlues-1.3.3-fixed
+          path: app/build/outputs/apk/debug/*.apk
+      - name: Release APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/*.apk MobileGlues-1.3.3-fixed.apk
+          gh release create "mg133-${{ github.run_number }}" MobileGlues-1.3.3-fixed.apk --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "MobileGlues 1.3.3 fixed (build ${{ github.run_number }})" --notes "Test build"
